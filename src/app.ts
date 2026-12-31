@@ -395,11 +395,14 @@ app.command('/attendance', async ({ ack, command, respond }) => {
       [['status', '=', 'Active']]
     );
 
-    const match = employees.find(
-      (e: any) =>
-        e.name.toLowerCase() === input.toLowerCase() ||
-        (e.employee_name || '').toLowerCase().includes(input.toLowerCase())
-    );
+    const normalizedInput = input.toLowerCase().replace(/\s+/g, '');
+    const inputLower = input.toLowerCase();
+
+    const match = employees.find((e: any) => {
+      const id = (e.name || '').toLowerCase();
+      const name = (e.employee_name || '').toLowerCase().replace(/\s+/g, '');
+      return id === inputLower || name.includes(normalizedInput) || id.includes(inputLower);
+    });
 
     if (!match) {
       await respond(`Employee "${input}" not found.`);
@@ -461,13 +464,15 @@ app.command('/missing-checkins', async ({ ack, command, client, respond }) => {
       [['status', '=', 'Active']]
     );
 
-    // Filter by employee if a name/ID was provided
+    // Filter by employee if a name/ID was provided (loose match, ignores spaces)
     if (input) {
-      employees = employees.filter(
-        (e: any) =>
-          e.name.toLowerCase() === input ||
-          (e.employee_name || '').toLowerCase().includes(input)
-      );
+      const normalizedInput = input.replace(/\s+/g, '');
+
+      employees = employees.filter((e: any) => {
+        const id = (e.name || '').toLowerCase();
+        const name = (e.employee_name || '').toLowerCase().replace(/\s+/g, '');
+        return id === input || name.includes(normalizedInput) || id.includes(input);
+      });
 
       if (employees.length === 0) {
         await respond(`Employee "${command.text.trim()}" not found.`);
