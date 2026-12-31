@@ -315,7 +315,6 @@ app.message(async ({ message, say }) => {
 
   const text = message.text.toLowerCase();
 
-  // Handle greetings inside thread
   if (text.includes('hi') || text.includes('hello') || text.includes('hey')) {
     await say({
       text: `Hello, <@${session.userId}>! How may I help you?`,
@@ -381,6 +380,186 @@ app.command('/apply-leave', async ({ ack, body, client }) => {
   });
 });
 
+app.command('/attendance', async ({ ack, command, respond }) => {
+  await ack();
+  const input = command.text.trim();
+  if (!input) {
+    await respond('Usage: /attendance <employee name or ID>');
+    return;
+  }
+
+  try {
+    const employees = await fetchFromERPNext(
+      'Employee',
+      ['name', 'employee_name'],
+      [['status', '=', 'Active']]
+    );
+
+    const match = employees.find(
+      (e: any) =>
+        e.name.toLowerCase() === input.toLowerCase() ||
+        (e.employee_name || '').toLowerCase().includes(input.toLowerCase())
+    );
+
+    if (!match) {
+      await respond(`Employee "${input}" not found.`);
+      return;
+    }
+
+    const now = new Date();
+    const year = now.getFullYear();
+    const month = now.getMonth() + 1;
+    const firstDay = `${year}-${String(month).padStart(2, '0')}-01`;
+    const lastDayDate = new Date(year, month, 0);
+    const lastDay = `${year}-${String(month).padStart(2, '0')}-${String(lastDayDate.getDate()).padStart(2, '0')}`;
+
+    const records = await fetchFromERPNext(
+      'Attendance',
+      ['employee', 'employee_name', 'attendance_date', 'status', 'late_entry'],
+      [
+        ['employee', '=', match.name],
+        ['attendance_date', '>=', firstDay],
+        ['attendance_date', '<=', lastDay],
+      ]
+    );
+
+    let present = 0;
+    let absent = 0;
+    let onLeave = 0;
+    let late = 0;
+
+    for (const r of records) {
+      if (r.status === 'Present') present++;
+      else if (r.status === 'Absent') absent++;
+      else if (r.status === 'On Leave') onLeave++;
+      if (r.late_entry === 1) late++;
+    }
+
+    const summary =
+      `*Attendance for ${match.employee_name} (${match.name}) — ${String(month).padStart(2, '0')}/${year}*\n` +
+      `• Present: ${present}\n` +
+      `• Absent: ${absent}\n` +
+      `• On Leave: ${onLeave}\n` +
+      `• Late: ${late}`;
+
+    await respond(summary);
+  } catch (error) {
+    console.error('Attendance command error:', error);
+    await respond('Could not fetch attendance from ERPNext.');
+  }
+});
+
+app.command('/missing-checkins', async ({ ack, command, client, respond }) => {
+  await ack();
+
+  try {
+    const input = command.text.trim().toLowerCase();
+
+    let employees = await fetchFromERPNext(
+      'Employee',
+      ['name', 'employee_name'],
+      [['status', '=', 'Active']]
+    );
+
+    // Filter by employee if a name/ID was provided
+    if (input) {
+      employees = employees.filter(
+        (e: any) =>
+          e.name.toLowerCase() === input ||
+          (e.employee_name || '').toLowerCase().includes(input)
+      );
+
+      if (employees.length === 0) {
+        await respond(`Employee "${command.text.trim()}" not found.`);
+        return;
+      }
+    }
+
+    const now = new Date();
+    const year = now.getFullYear();
+    const month = now.getMonth() + 1;
+    const firstDay = `${year}-${String(month).padStart(2, '0')}-01`;
+    const todayStr = `${year}-${String(month).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+
+    const holidays = await fetchFromERPNext(
+      'Holiday',
+      ['holiday_date', 'description', 'weekly_off'],
+      [
+        ['holiday_date', '>=', firstDay],
+        ['holiday_date', '<=', todayStr],
+      ]
+    );
+    const holidayDates = new Set(holidays.map((h: any) => h.holiday_date));
+
+    const attendance = await fetchFromERPNext(
+      'Attendance',
+      ['employee', 'attendance_date'],
+      [
+        ['attendance_date', '>=', firstDay],
+        ['attendance_date', '<=', todayStr],
+      ]
+    );
+    const attendanceSet = new Set(
+      attendance.map((a: any) => `${a.employee}|${a.attendance_date}`)
+    );
+
+    const leaves = await fetchFromERPNext(
+      'Leave Application',
+      ['employee', 'from_date', 'to_date'],
+      [
+        ['status', '=', 'Approved'],
+        ['docstatus', '=', 1],
+        ['from_date', '<=', todayStr],
+        ['to_date', '>=', firstDay],
+      ]
+    );
+
+    const workingDays: string[] = [];
+    for (let d = 1; d <= now.getDate(); d++) {
+      const date = new Date(year, month - 1, d);
+      const dayOfWeek = date.getDay();
+      if (dayOfWeek === 0 || dayOfWeek === 6) continue;
+      const dateStr = `${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      if (holidayDates.has(dateStr)) continue;
+      workingDays.push(dateStr);
+    }
+
+    const missing: string[] = [];
+    for (const emp of employees) {
+      const missingDays: string[] = [];
+      for (const day of workingDays) {
+        const hasAtt = attendanceSet.has(`${emp.name}|${day}`);
+        const onLeave = leaves.some(
+          (l: any) =>
+            l.employee === emp.name && l.from_date <= day && l.to_date >= day
+        );
+        if (!hasAtt && !onLeave) {
+          missingDays.push(day);
+        }
+      }
+      if (missingDays.length > 0) {
+        const preview = missingDays.slice(0, 3).join(', ');
+        const extra = missingDays.length > 3 ? ` (+${missingDays.length - 3} more)` : '';
+        missing.push(
+          `• ${emp.employee_name} (${emp.name}): ${missingDays.length} missing — ${preview}${extra}`
+        );
+      }
+    }
+
+    const message =
+      missing.length > 0
+        ? `*Missing check-ins this month:*\n${missing.join('\n')}`
+        : '✅ All selected employees have check-ins or approved leave for working days.';
+
+    const channel = process.env.SLACK_NOTIFY_CHANNEL || '#bot-test';
+    await client.chat.postMessage({ channel, text: message });
+    await respond('✅ Missing check-ins report posted to #bot-test.');
+  } catch (error) {
+    console.error('Missing check-ins error:', error);
+    await respond('Could not fetch missing check-ins from ERPNext.');
+  }
+});
+
 // 4. Button action → open modal
 app.action('apply_leave_button', async ({ ack, body, client }) => {
   await ack();
@@ -430,7 +609,6 @@ app.view('leave_application_modal', async ({ ack, body, view, client }) => {
   await ack();
 
   try {
-    // Fetch employee's company (required by ERPNext)
     const empRes = await erp.get(`/api/resource/Employee/${encodeURIComponent(employee)}`);
     const company = empRes.data.data.company;
 
