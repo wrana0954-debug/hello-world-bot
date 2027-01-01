@@ -1,6 +1,7 @@
-import { App } from '@slack/bolt';
 import 'dotenv/config';
+import { App } from '@slack/bolt';
 import axios from 'axios';
+import { formatDate, formatTime, getMonthRange } from './dateUtils';
 
 const app = new App({
   token: process.env.SLACK_BOT_TOKEN,
@@ -8,12 +9,6 @@ const app = new App({
   appToken: process.env.SLACK_APP_TOKEN,
 });
 
-interface Session {
-  userId: string;
-}
-const sessions = new Map<string, Session>();
-
-// Axios instance for ERPNext
 const erp = axios.create({
   baseURL: process.env.ERPNEXT_URL,
   timeout: 10000,
@@ -22,341 +17,122 @@ const erp = axios.create({
   },
 });
 
-// Generic ERPNext fetch
-async function fetchFromERPNext(
-  doctype: string,
-  fields: string[],
-  filters: any[] = [],
-  limit = 50
-): Promise<any[]> {
+// ---------- Helpers ----------
+
+// Fetches all records (limit_page_length: 0)
+async function fetchFromERPNext(doctype: string, fields: string[], filters: any[] = []): Promise<any[]> {
   const res = await erp.get(`/api/resource/${encodeURIComponent(doctype)}`, {
-    params: {
-      fields: JSON.stringify(fields),
-      filters: JSON.stringify(filters),
-      limit_page_length: limit,
-    },
+    params: { fields: JSON.stringify(fields), filters: JSON.stringify(filters), limit_page_length: 0 },
   });
   return res.data.data || [];
 }
 
-// Employee list
-async function getEmployeeList(): Promise<string> {
-  const employees = await fetchFromERPNext(
-    'Employee',
-    ['name', 'employee_name', 'status'],
-    [['status', '=', 'Active']]
-  );
+const isHR = (slackId: string) =>
+  (process.env.HR_USER_IDS || '').split(',').map((id) => id.trim()).includes(slackId);
 
-  if (employees.length === 0) return 'No active employees found in ERPNext.';
+const clean = (s: string) => (s || '').toLowerCase().replace(/\s+/g, '');
 
-  const list = employees.map((e: any) => `• ${e.employee_name} (${e.name})`).join('\n');
-  return `*Employee List from ERPNext:*\n${list}`;
+const activeEmployees = () =>
+  fetchFromERPNext('Employee', ['name', 'employee_name', 'company', 'user_id'], [['status', '=', 'Active']]);
+
+// Match the Slack user to their employee: Slack email -> Employee.user_id
+async function getOwnEmployee(client: any, slackId: string) {
+  const info = await client.users.info({ user: slackId });
+  const email = info.user?.profile?.email?.toLowerCase();
+  const found = (await activeEmployees()).filter((e) => email && e.user_id?.toLowerCase() === email);
+  return found.length === 1 ? found[0] : null;
 }
 
-// Attendance list with optional status filter
-async function getAttendanceList(statusFilter?: 'Present' | 'Absent' | 'On Leave'): Promise<string> {
-  const filters: any[] = [];
-  if (statusFilter) filters.push(['status', '=', statusFilter]);
+// HR: everyone, or the person named. Others: only themselves.
+async function resolveTarget(client: any, slackId: string, typed: string) {
+  const wanted = clean(typed);
+  const matches = (e: any) => clean(e.name) === wanted || clean(e.employee_name) === wanted;
 
-  const records = await fetchFromERPNext(
+  if (isHR(slackId)) {
+    const all = await activeEmployees();
+    if (!wanted) return { emps: all, error: '' };
+    const exact = all.filter(matches);
+    const found = exact.length ? exact : all.filter((e) => clean(e.employee_name).includes(wanted));
+    if (found.length === 1) return { emps: found, error: '' };
+    const names = found.map((e) => `${e.employee_name} (${e.name})`).join(', ');
+    return { emps: [], error: found.length ? `More than one match, use the ID: ${names}` : `No employee matches "${typed}".` };
+  }
+
+  const me = await getOwnEmployee(client, slackId);
+  if (!me) return { emps: [], error: 'Your Slack email is not linked to an employee. Please contact HR.' };
+  if (wanted && !matches(me)) return { emps: [], error: 'You can only see your own data.' };
+  return { emps: [me], error: '' };
+}
+
+// Submitted attendance for the current month
+function monthAttendance(employee?: string) {
+  const [firstDay, lastDay] = getMonthRange();
+  const filters: any[] = [
+    ['docstatus', '=', 1],
+    ['attendance_date', '>=', firstDay],
+    ['attendance_date', '<=', lastDay],
+  ];
+  if (employee) filters.push(['employee', '=', employee]);
+  return fetchFromERPNext(
     'Attendance',
-    ['employee', 'employee_name', 'attendance_date', 'status'],
+    ['employee', 'attendance_date', 'status', 'late_entry', 'early_exit', 'in_time', 'out_time'],
     filters
   );
-
-  if (records.length === 0) {
-    return statusFilter
-      ? `No attendance records found with status: ${statusFilter}.`
-      : 'No attendance records found in ERPNext.';
-  }
-
-  const list = records
-    .slice(0, 10)
-    .map((r: any) => `• ${r.employee_name || r.employee} — ${r.attendance_date} — ${r.status}`)
-    .join('\n');
-
-  const title = statusFilter
-    ? `*Attendance (${statusFilter}) from ERPNext:*`
-    : '*Recent Attendance from ERPNext:*';
-
-  return `${title}\n${list}`;
 }
 
-// Count attendance by status
-async function countAttendance(status: 'Present' | 'Absent' | 'On Leave'): Promise<string> {
-  const records = await fetchFromERPNext(
-    'Attendance',
-    ['employee', 'status'],
-    [['status', '=', status]]
-  );
-  return `There are *${records.length}* employee(s) with status *${status}*.`;
+const lateShort = (records: any[]) => ({
+  late: records.filter((r) => r.late_entry).length,
+  short: records.filter((r) => r.early_exit).length,
+});
+
+// ---------- @mentions, DMs and threads ----------
+
+const HELP = 'Use `/late-summary` or `/attendance` to see your own data, or `/apply-leave` to apply for leave.';
+
+async function answer(text: string, userId: string): Promise<string> {
+  if (/\b(hi|hello|hey)\b/.test(text)) return `Hello, <@${userId}>! How may I help you?`;
+  if (/\b(bye|thanks|thank you)\b/.test(text)) return `You're welcome, <@${userId}>! 👋`;
+  if (/\b(salary|pay)\b/.test(text)) return 'For salary questions, please contact HR at hr@company.com.';
+  if (/policy|rules/.test(text)) return 'You can find company policies in the #all-waleed channel.';
+  if (/apply (for )?leave/.test(text)) return 'Type `/apply-leave` to open the leave form.';
+
+  // Other people's data is only for HR
+  if (isHR(userId) && /employee|staff/.test(text)) {
+    const list = (await activeEmployees()).map((e) => `• ${e.employee_name} (${e.name})`);
+    return `*Employees:*\n${list.join('\n')}`;
+  }
+  return isHR(userId) ? `${HELP} Add a name to look up one employee.` : HELP;
 }
 
-// Leave applications list
-async function getLeaveList(): Promise<string> {
-  const records = await fetchFromERPNext(
-    'Leave Application',
-    ['name', 'employee', 'leave_type', 'from_date', 'to_date', 'status']
-  );
-
-  if (records.length === 0) return 'No leave applications found in ERPNext.';
-
-  const list = records
-    .slice(0, 10)
-    .map((r: any) => `• ${r.employee} — ${r.leave_type} — ${r.from_date} to ${r.to_date} — ${r.status}`)
-    .join('\n');
-
-  return `*Leave Applications from ERPNext:*\n${list}`;
+async function reply(text: string, userId: string, say: any, thread_ts?: string) {
+  try {
+    await say({ text: await answer(text.toLowerCase(), userId), thread_ts });
+  } catch (error) {
+    console.error('ERPNext error:', error);
+    await say({ text: 'Sorry, I could not reach ERPNext right now.', thread_ts });
+  }
 }
 
-// Answer HR questions
-async function answerHRQuestion(text: string): Promise<string> {
-  if (text.includes('employee') || text.includes('list') || text.includes('staff')) {
-    return getEmployeeList();
-  }
+const threads = new Set<string>();
 
-  if (text.includes('how many') || text.includes('count') || text.includes('number of')) {
-    if (text.includes('present')) return countAttendance('Present');
-    if (text.includes('absent')) return countAttendance('Absent');
-    if (text.includes('leave')) return countAttendance('On Leave');
-  }
-
-  if (text.includes('present')) return getAttendanceList('Present');
-  if (text.includes('absent')) return getAttendanceList('Absent');
-  if (text.includes('on leave')) return getAttendanceList('On Leave');
-  if (text.includes('leave') && (text.includes('application') || text.includes('applied'))) {
-    return getLeaveList();
-  }
-  if (text.includes('attendance')) return getAttendanceList();
-
-  if (text.includes('salary') || text.includes('pay')) {
-    return 'For salary questions, please contact HR at hr@company.com.';
-  }
-  if (text.includes('policy') || text.includes('rules')) {
-    return 'You can find company policies in the #all-waleed channel.';
-  }
-
-  return `Thanks for your question! I'm still learning. Try asking about "employees", "attendance", "present", "absent", "on leave", "leave application", "salary", or "policy".`;
-}
-
-// Leave modal view (only Leave Without Pay, all active employees)
-async function getLeaveModalView() {
-  const employees = await fetchFromERPNext(
-    'Employee',
-    ['name', 'employee_name'],
-    [['status', '=', 'Active']]
-  );
-
-  const employeeOptions =
-    employees.length > 0
-      ? employees.map((e: any) => ({
-          text: { type: 'plain_text' as const, text: e.employee_name || e.name },
-          value: e.name,
-        }))
-      : [
-          {
-            text: { type: 'plain_text' as const, text: 'No active employees found' },
-            value: 'NONE',
-          },
-        ];
-
-  return {
-    type: 'modal' as const,
-    callback_id: 'leave_application_modal',
-    title: { type: 'plain_text' as const, text: 'Apply for Leave' },
-    submit: { type: 'plain_text' as const, text: 'Submit' },
-    close: { type: 'plain_text' as const, text: 'Cancel' },
-    blocks: [
-      {
-        type: 'input' as const,
-        block_id: 'employee_block',
-        label: { type: 'plain_text' as const, text: 'Employee' },
-        element: {
-          type: 'static_select' as const,
-          action_id: 'employee_select',
-          placeholder: { type: 'plain_text' as const, text: 'Select employee' },
-          options: employeeOptions,
-        },
-      },
-      {
-        type: 'input' as const,
-        block_id: 'leave_type_block',
-        label: { type: 'plain_text' as const, text: 'Leave Type' },
-        element: {
-          type: 'static_select' as const,
-          action_id: 'leave_type_select',
-          placeholder: { type: 'plain_text' as const, text: 'Leave Without Pay' },
-          options: [
-            {
-              text: { type: 'plain_text' as const, text: 'Leave Without Pay' },
-              value: 'Leave Without Pay',
-            },
-          ],
-          initial_option: {
-            text: { type: 'plain_text' as const, text: 'Leave Without Pay' },
-            value: 'Leave Without Pay',
-          },
-        },
-      },
-      {
-        type: 'input' as const,
-        block_id: 'from_date_block',
-        label: { type: 'plain_text' as const, text: 'From Date' },
-        element: { type: 'datepicker' as const, action_id: 'from_date' },
-      },
-      {
-        type: 'input' as const,
-        block_id: 'to_date_block',
-        label: { type: 'plain_text' as const, text: 'To Date' },
-        element: { type: 'datepicker' as const, action_id: 'to_date' },
-      },
-      {
-        type: 'input' as const,
-        block_id: 'reason_block',
-        label: { type: 'plain_text' as const, text: 'Reason' },
-        element: {
-          type: 'plain_text_input' as const,
-          action_id: 'reason',
-          multiline: true,
-          placeholder: { type: 'plain_text' as const, text: 'Optional reason' },
-        },
-        optional: true,
-      },
-    ],
-  };
-}
-
-// Message with "Apply for Leave" button
-function getApplyLeaveMessage() {
-  return {
-    text: 'Click the button below to apply for leave.',
-    blocks: [
-      {
-        type: 'section',
-        text: {
-          type: 'mrkdwn',
-          text: '📝 Click the button below to open the leave application form.',
-        },
-      },
-      {
-        type: 'actions',
-        elements: [
-          {
-            type: 'button',
-            text: { type: 'plain_text', text: 'Apply for Leave' },
-            style: 'primary',
-            action_id: 'apply_leave_button',
-          },
-        ],
-      },
-    ],
-  };
-}
-
-// 1. @mention handler
 app.event('app_mention', async ({ event, say }) => {
   if (!event.user) return;
-
-  const text = event.text.toLowerCase();
-
-  if (
-    text.includes('apply leave') ||
-    text.includes('apply for leave') ||
-    text.includes('want to apply leave')
-  ) {
-    await say({
-      ...getApplyLeaveMessage(),
-      thread_ts: event.ts,
-    });
-    return;
-  }
-
-  if (text.includes('hi') || text.includes('hello') || text.includes('hey')) {
-    sessions.set(event.ts, { userId: event.user });
-    await say({
-      text: `Hello, <@${event.user}>! How may I help you?`,
-      thread_ts: event.ts,
-    });
-    return;
-  }
-
-  try {
-    const reply = await answerHRQuestion(text);
-    await say({ text: reply, thread_ts: event.ts });
-  } catch (error) {
-    console.error('ERPNext error:', error);
-    await say({
-      text: 'Sorry, I could not reach ERPNext right now.',
-      thread_ts: event.ts,
-    });
-  }
+  const thread = event.thread_ts || event.ts;
+  threads.add(thread);
+  await reply(event.text, event.user, say, thread);
 });
 
-// 2. Thread follow-up handler
 app.message(async ({ message, say }) => {
-  if (
-    message.subtype ||
-    !('user' in message) ||
-    !message.user ||
-    !('text' in message) ||
-    !message.text
-  ) {
-    return;
-  }
-
-  if (message.text.includes('<@')) return;
-  if (!message.thread_ts) return;
-
-  let session = sessions.get(message.thread_ts);
-  if (!session) {
-    session = { userId: message.user };
-    sessions.set(message.thread_ts, session);
-  }
-
-  const text = message.text.toLowerCase();
-
-  // Handle greetings inside thread
-  if (text.includes('hi') || text.includes('hello') || text.includes('hey')) {
-    await say({
-      text: `Hello, <@${session.userId}>! How may I help you?`,
-      thread_ts: message.thread_ts,
-    });
-    return;
-  }
-
-  if (text.includes('bye') || text.includes('thanks') || text.includes('thank you')) {
-    sessions.delete(message.thread_ts);
-    await say({
-      text: `You're welcome, <@${session.userId}>! 👋`,
-      thread_ts: message.thread_ts,
-    });
-    return;
-  }
-
-  try {
-    if (
-      text.includes('apply leave') ||
-      text.includes('apply for leave') ||
-      text.includes('want to apply leave')
-    ) {
-      await say({
-        ...getApplyLeaveMessage(),
-        thread_ts: message.thread_ts,
-      });
-    } else {
-      const reply = await answerHRQuestion(text);
-      await say({ text: reply, thread_ts: message.thread_ts });
-    }
-  } catch (error) {
-    console.error('ERPNext error:', error);
-    await say({
-      text: 'Sorry, I could not reach ERPNext right now.',
-      thread_ts: message.thread_ts,
-    });
+  if (message.subtype || !message.user || !message.text || message.text.includes('<@')) return;
+  if (message.channel_type === 'im') {
+    await reply(message.text, message.user, say, message.thread_ts);
+  } else if (message.thread_ts && threads.has(message.thread_ts)) {
+    await reply(message.text, message.user, say, message.thread_ts);
   }
 });
 
-// 3. Slash commands
+// ---------- Slash commands ----------
+
 app.command('/hello', async ({ ack, respond }) => {
   await ack();
   await respond('Hello from the bot! How may I help you?');
@@ -365,121 +141,201 @@ app.command('/hello', async ({ ack, respond }) => {
 app.command('/status', async ({ ack, respond }) => {
   await ack();
   try {
-    await fetchFromERPNext('Employee', ['name'], [['status', '=', 'Active']], 1);
+    await fetchFromERPNext('Employee', ['name']);
     await respond('✅ Bot is running and ERPNext is reachable.');
   } catch {
     await respond('❌ Bot is running but ERPNext is not reachable.');
   }
 });
 
-app.command('/apply-leave', async ({ ack, body, client }) => {
+// Own counts by DM. HR can add a name to see one person's days.
+app.command('/late-summary', async ({ ack, command, client, respond }) => {
   await ack();
-  const view = await getLeaveModalView();
-  await client.views.open({
-    trigger_id: body.trigger_id,
-    view,
-  });
-});
-
-// 4. Button action → open modal
-app.action('apply_leave_button', async ({ ack, body, client }) => {
-  await ack();
-
-  if ('trigger_id' in body) {
-    const view = await getLeaveModalView();
-    await client.views.open({
-      trigger_id: body.trigger_id,
-      view,
-    });
-  }
-});
-
-// 5. Modal submission → create Leave Application in ERPNext
-app.view('leave_application_modal', async ({ ack, body, view, client }) => {
-  const values = view.state.values;
-
-  const employee = values.employee_block.employee_select.selected_option?.value;
-  const fromDate = values.from_date_block.from_date.selected_date;
-  const toDate = values.to_date_block.to_date.selected_date;
-  const reason = values.reason_block.reason.value || '';
-
-  if (!fromDate || !toDate) {
-    await ack({
-      response_action: 'errors',
-      errors: { from_date_block: 'Please select both dates.' },
-    });
-    return;
-  }
-
-  if (fromDate > toDate) {
-    await ack({
-      response_action: 'errors',
-      errors: { to_date_block: 'To date must be after From date.' },
-    });
-    return;
-  }
-
-  if (!employee || employee === 'NONE') {
-    await ack({
-      response_action: 'errors',
-      errors: { employee_block: 'Please select a valid employee.' },
-    });
-    return;
-  }
-
-  await ack();
-
   try {
-    // Fetch employee's company (required by ERPNext)
-    const empRes = await erp.get(`/api/resource/Employee/${encodeURIComponent(employee)}`);
-    const company = empRes.data.data.company;
-
-    const res = await erp.post('/api/resource/Leave Application', {
-      employee: employee,
-      leave_type: 'Leave Without Pay',
-      from_date: fromDate,
-      to_date: toDate,
-      description: reason,
-      company: company,
-      status: 'Open',
-    });
-
-    const leaveId = res.data.data.name;
-
-    const channelToNotify =
-      (body as any).channel?.id || process.env.SLACK_NOTIFY_CHANNEL || '#bot-test';
-
-    await client.chat.postMessage({
-      channel: channelToNotify,
-      text: `✅ Leave Application created: *${leaveId}* for ${employee} (${fromDate} to ${toDate}).`,
-    });
-  } catch (error: any) {
-    console.error('Leave creation error:', error.response?.data || error.message);
-
-    let errorMsg = error.message;
-    if (error.response?.data) {
-      const data = error.response.data;
-      if (data._server_messages) {
-        try {
-          const msgs = JSON.parse(data._server_messages);
-          errorMsg = msgs.map((m: string) => JSON.parse(m).message).join('\n');
-        } catch {
-          errorMsg = JSON.stringify(data);
-        }
-      } else if (data.exception) {
-        errorMsg = data.exception;
-      } else {
-        errorMsg = JSON.stringify(data);
+    const typed = command.text.trim();
+    const { emps, error } = await resolveTarget(client, command.user_id, typed);
+    if (error) {
+      await respond(`❌ ${error}`);
+      return;
+    }
+    const all = await monthAttendance();
+    const [firstDay, lastDay] = getMonthRange();
+    const lines = [`*Late & short hours, ${firstDay} to ${lastDay}*`];
+    for (const emp of emps) {
+      const { late, short } = lateShort(all.filter((r) => r.employee === emp.name));
+      lines.push(`• ${emp.employee_name} (${emp.name}): late ${late}, short hours ${short}`);
+    }
+    // Day-by-day detail only for an HR lookup
+    if (typed && isHR(command.user_id)) {
+      const records = all.filter((r) => r.employee === emps[0].name);
+      records.sort((a, b) => a.attendance_date.localeCompare(b.attendance_date));
+      for (const r of records) {
+        const flags = `${r.late_entry ? ' LATE' : ''}${r.early_exit ? ' SHORT' : ''}`;
+        lines.push(`${r.attendance_date}: ${r.status}, in ${formatTime(r.in_time)}, out ${formatTime(r.out_time)}${flags}`);
       }
     }
+    await client.chat.postMessage({ channel: command.user_id, text: lines.join('\n') });
+    await respond('✅ Sent to your DM.');
+  } catch (error) {
+    console.error('Late summary error:', error);
+    await respond('❌ Could not fetch the late summary.');
+  }
+});
 
-    const channelToNotify =
-      (body as any).channel?.id || process.env.SLACK_NOTIFY_CHANNEL || '#bot-test';
-
-    await client.chat.postMessage({
-      channel: channelToNotify,
-      text: `❌ Could not create Leave Application:\n${errorMsg}`,
+// HR only, posted to the HR channel
+app.command('/late-summary-all', async ({ ack, command, client, respond }) => {
+  await ack();
+  try {
+    if (!isHR(command.user_id)) {
+      await respond('❌ Only HR can run this command.');
+      return;
+    }
+    const channel = process.env.SLACK_HR_CHANNEL;
+    if (!channel) {
+      await respond('❌ SLACK_HR_CHANNEL is not set in .env.');
+      return;
+    }
+    const records = await monthAttendance();
+    const lines = (await activeEmployees()).flatMap((e) => {
+      const { late, short } = lateShort(records.filter((r) => r.employee === e.name));
+      return late || short ? [`• ${e.employee_name} (${e.name}): late ${late}, short hours ${short}`] : [];
     });
+    const [firstDay, lastDay] = getMonthRange();
+    await client.chat.postMessage({
+      channel,
+      text: `*Late & short-hours summary (${firstDay} to ${lastDay})*\n${lines.join('\n') || 'Nothing this month.'}`,
+    });
+    await respond('✅ Summary posted to the HR channel.');
+  } catch (error) {
+    console.error('Late summary all error:', error);
+    await respond('❌ Could not post the summary.');
+  }
+});
+
+app.command('/attendance', async ({ ack, command, client, respond }) => {
+  await ack();
+  try {
+    const { emps, error } = await resolveTarget(client, command.user_id, command.text.trim());
+    if (error) {
+      await respond(`❌ ${error}`);
+      return;
+    }
+    const all = await monthAttendance();
+    const lines = emps.map((emp) => {
+      const records = all.filter((r) => r.employee === emp.name);
+      const count = (status: string) => records.filter((r) => r.status === status).length;
+      const { late, short } = lateShort(records);
+      return (
+        `*${emp.employee_name}* (${emp.name})\n` +
+        `Present ${count('Present')} | Absent ${count('Absent')} | Leave ${count('On Leave')} | ` +
+        `Half Day ${count('Half Day')} | WFH ${count('Work From Home')} | Late ${late} | Short ${short}`
+      );
+    });
+    await respond(`*Attendance, this month*\n\n${lines.join('\n\n') || 'No employees found.'}`);
+  } catch (error) {
+    console.error('Attendance error:', error);
+    await respond('❌ Could not fetch attendance.');
+  }
+});
+
+app.command('/missing-checkins', async ({ ack, command, client, respond }) => {
+  await ack();
+  try {
+    const { emps, error } = await resolveTarget(client, command.user_id, command.text.trim());
+    if (error) {
+      await respond(`❌ ${error}`);
+      return;
+    }
+    const now = new Date();
+    const [firstDay] = getMonthRange(now);
+    const today = formatDate(now);
+    const holidays = await fetchFromERPNext('Holiday', ['holiday_date'], [
+      ['holiday_date', '>=', firstDay],
+      ['holiday_date', '<=', today],
+    ]);
+    const leaves = await fetchFromERPNext('Leave Application', ['employee', 'from_date', 'to_date'], [
+      ['status', '=', 'Approved'],
+      ['docstatus', '=', 1],
+    ]);
+    const records = await monthAttendance();
+    const off = new Set(holidays.map((h) => h.holiday_date));
+
+    const lines = emps.map((emp) => {
+      const done = new Set(records.filter((r) => r.employee === emp.name).map((r) => r.attendance_date));
+      const missing: string[] = [];
+      for (let d = 1; d <= now.getDate(); d++) {
+        const date = new Date(now.getFullYear(), now.getMonth(), d);
+        const day = formatDate(date);
+        const weekend = date.getDay() === 0 || date.getDay() === 6;
+        const onLeave = leaves.some((l) => l.employee === emp.name && l.from_date <= day && l.to_date >= day);
+        if (!weekend && !off.has(day) && !onLeave && !done.has(day)) missing.push(day);
+      }
+      return `• ${emp.employee_name} (${emp.name}): ${missing.join(', ') || 'none'}`;
+    });
+    await respond(`*Missing check-ins, this month*\n${lines.join('\n') || 'No employees found.'}`);
+  } catch (error) {
+    console.error('Missing check-ins error:', error);
+    await respond('❌ Could not fetch missing check-ins.');
+  }
+});
+
+// ---------- Leave form: always for the person using it ----------
+
+function leaveModal(): any {
+  const input = (block_id: string, label: string, element: any, optional = false) => ({
+    type: 'input',
+    block_id,
+    optional,
+    label: { type: 'plain_text', text: label },
+    element,
+  });
+  return {
+    type: 'modal',
+    callback_id: 'leave_application_modal',
+    title: { type: 'plain_text', text: 'Apply for Leave' },
+    submit: { type: 'plain_text', text: 'Submit' },
+    blocks: [
+      input('from', 'From date', { type: 'datepicker', action_id: 'value' }),
+      input('to', 'To date', { type: 'datepicker', action_id: 'value' }),
+      input('reason', 'Reason (Leave Without Pay)', { type: 'plain_text_input', action_id: 'value', multiline: true }, true),
+    ],
+  };
+}
+
+app.command('/apply-leave', async ({ ack, body, client }) => {
+  await ack();
+  await client.views.open({ trigger_id: body.trigger_id, view: leaveModal() });
+});
+
+app.view('leave_application_modal', async ({ ack, body, view, client }) => {
+  const from = view.state.values.from.value.selected_date!;
+  const to = view.state.values.to.value.selected_date!;
+  if (from > to) {
+    await ack({ response_action: 'errors', errors: { to: 'To date cannot be before From date.' } });
+    return;
+  }
+  await ack();
+
+  const dm = (text: string) => client.chat.postMessage({ channel: body.user.id, text });
+  try {
+    const emp = await getOwnEmployee(client, body.user.id);
+    if (!emp) {
+      await dm('❌ Your Slack email is not linked to an employee. Please contact HR.');
+      return;
+    }
+    const res = await erp.post('/api/resource/Leave Application', {
+      employee: emp.name,
+      company: emp.company,
+      leave_type: 'Leave Without Pay',
+      from_date: from,
+      to_date: to,
+      description: view.state.values.reason.value.value || '',
+      status: 'Open',
+    });
+    await dm(`✅ Leave Application created: ${res.data.data.name} (${from} to ${to}).`);
+  } catch (error: any) {
+    console.error('Leave creation error:', error.response?.data || error.message);
+    await dm(`❌ Could not create the leave application: ${error.response?.data?.exception || error.message}`);
   }
 });
 
